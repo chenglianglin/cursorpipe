@@ -115,6 +115,14 @@ class ChatCompletionChoice(BaseModel):
     finish_reason: Literal["stop", "length"] = "stop"
 
 
+class OpenWebUIUploadedFile(BaseModel):
+    """Open WebUI ``/api/v1/files`` record after post-generation upload."""
+
+    id: str
+    filename: str = ""
+    local_path: str = ""
+
+
 class CursorMetadata(BaseModel):
     duration_ms: int = 0
     run_id: str | None = None
@@ -124,6 +132,7 @@ class CursorMetadata(BaseModel):
     thinking_duration_ms: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    openwebui_files: list[OpenWebUIUploadedFile] = Field(default_factory=list)
 
 
 class CompletionTokensDetails(BaseModel):
@@ -174,6 +183,7 @@ class ChatCompletionChunk(BaseModel):
     model: str
     choices: list[StreamChoice]
     usage: CompletionUsage | None = None
+    cursor_metadata: CursorMetadata | None = None
 
 
 # ── Models endpoint ──────────────────────────────────────────────────────────────

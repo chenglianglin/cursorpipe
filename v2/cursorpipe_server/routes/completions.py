@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from pathlib import Path
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -39,6 +40,12 @@ from cursorpipe._client import (
     stream_complete_stateful,
 )
 from cursorpipe._config import settings
+from cursorpipe._delivery import (
+    deliver_new_files,
+    join_media_suffix,
+    open_terminal_user_id,
+)
+from cursorpipe._generated_assets import AssetSnapshot, snapshot_generated_assets
 from cursorpipe_server.schemas import (
     ChatCompletionChunk,
     ChatCompletionChoice,
@@ -48,6 +55,7 @@ from cursorpipe_server.schemas import (
     CompletionUsage,
     CursorMetadata,
     DeltaMessage,
+    OpenWebUIUploadedFile,
     StreamChoice,
 )
 from cursorpipe_server.usage import token_usage_to_openai
@@ -263,7 +271,12 @@ def _openai_usage(result: CompletionResult) -> CompletionUsage | None:
     return token_usage_to_openai(result.usage)
 
 
-def _cursor_metadata(result: CompletionResult, session_id: str | None = None) -> CursorMetadata:
+def _cursor_metadata(
+    result: CompletionResult,
+    session_id: str | None = None,
+    *,
+    openwebui_files: list[OpenWebUIUploadedFile] | None = None,
+) -> CursorMetadata:
     usage = result.usage
     return CursorMetadata(
         duration_ms=result.duration_ms,
@@ -274,7 +287,68 @@ def _cursor_metadata(result: CompletionResult, session_id: str | None = None) ->
         thinking_duration_ms=result.thinking_duration_ms,
         cache_read_tokens=usage.cache_read_tokens if usage else 0,
         cache_write_tokens=usage.cache_write_tokens if usage else 0,
+        openwebui_files=list(openwebui_files or ()),
     )
+
+
+def _request_bearer_token(request: Request | None) -> str | None:
+    if request is None:
+        return None
+    auth = request.headers.get("Authorization", "").strip()
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        return token or None
+    return None
+
+
+def _openwebui_upload_token(request: Request | None) -> str | None:
+    override = settings.openwebui_api_key.strip()
+    if override:
+        return override
+    return _request_bearer_token(request)
+
+
+def _delivery_user_text(messages: list) -> str:
+    message = _current_user_message(messages)
+    if message is None:
+        return ""
+    return _extract_active_user_instruction(_message_text(message))
+
+
+async def _finish_generated_delivery(
+    before: AssetSnapshot | None,
+    *,
+    request: Request | None,
+    workspace_cwd: Path | None,
+    user_text: str,
+    session_id: str,
+) -> tuple[str, list[OpenWebUIUploadedFile]]:
+    header = request.headers.get(USER_ID_HEADER) if request is not None else None
+    result = await deliver_new_files(
+        before,
+        user_text=user_text,
+        workspace_cwd=workspace_cwd,
+        openwebui_base_url=settings.openwebui_base_url,
+        openwebui_token=_openwebui_upload_token(request),
+        upload_enabled=settings.openwebui_upload_generated_images,
+        user_id=open_terminal_user_id(header, session_id),
+    )
+    uploaded = [
+        OpenWebUIUploadedFile(
+            id=item.id,
+            filename=item.filename,
+            local_path=item.local_path,
+        )
+        for item in result.uploaded
+    ]
+    return result.media_suffix, uploaded
+
+
+def _asset_snapshot_for_request(
+    *,
+    workspace_cwd: Path | None,
+) -> AssetSnapshot:
+    return snapshot_generated_assets(workspace_cwd=workspace_cwd)
 
 
 # ── Main endpoint ────────────────────────────────────────────────────────────
@@ -301,20 +375,26 @@ async def chat_completions(request: Request, body: ChatCompletionRequest):
         _log_stateful_routing_debug(
             incoming_session_id, x_user_id_raw, user_id_value
         )
+        from cursorpipe._user_workspace import resolve_workspace_layout
+
+        layout = resolve_workspace_layout(incoming_session_id, user_id_value)
         return await _handle_stateful(
             body=body,
             model=model,
             incoming_session_id=incoming_session_id,
             user_id_value=user_id_value,
+            workspace_cwd=layout.cwd,
             cursor_client=cursor_client,
             session_store=session_store,
             expose_thinking=expose_thinking,
+            request=request,
         )
     return await _handle_stateless(
         body=body,
         model=model,
         cursor_client=cursor_client,
         expose_thinking=expose_thinking,
+        request=request,
     )
 
 
@@ -326,10 +406,14 @@ async def _handle_stateless(
     model: str,
     cursor_client,
     expose_thinking: bool,
+    request: Request,
 ):
     messages = _messages_as_dicts(body.messages)
     images = _current_turn_images(messages)
     cursor_params = body.cursor_params or None
+    asset_before = _asset_snapshot_for_request(workspace_cwd=None)
+    user_text = _delivery_user_text(messages)
+    session_id = _incoming_session_id(request)
 
     if body.stream:
         return EventSourceResponse(
@@ -341,25 +425,36 @@ async def _handle_stateless(
                 images=images,
                 expose_thinking=expose_thinking,
                 include_usage=_include_stream_usage(body),
+                asset_before=asset_before,
+                request=request,
+                user_text=user_text,
+                session_id=session_id,
             ),
             media_type="text/event-stream",
         )
 
     result = await complete(messages, model, cursor_client, cursor_params, images=images)
+    media_suffix, owui_files = await _finish_generated_delivery(
+        asset_before,
+        request=request,
+        workspace_cwd=None,
+        user_text=user_text,
+        session_id=session_id,
+    )
     return JSONResponse(
         ChatCompletionResponse(
             model=result.actual_model or model,
             choices=[
                 ChatCompletionChoice(
                     message=ChatCompletionMessage(
-                        content=result.text,
+                        content=join_media_suffix(result.text, media_suffix),
                         reasoning_content=result.thinking or None,
                     ),
                     finish_reason=result.finish_reason,  # type: ignore[arg-type]
                 )
             ],
             usage=_openai_usage(result),
-            cursor_metadata=_cursor_metadata(result),
+            cursor_metadata=_cursor_metadata(result, openwebui_files=owui_files),
         ).model_dump(exclude_none=True)
     )
 
@@ -373,6 +468,10 @@ async def _stateless_stream_generator(
     *,
     expose_thinking: bool,
     include_usage: bool = False,
+    asset_before: AssetSnapshot | None = None,
+    request: Request | None = None,
+    user_text: str = "",
+    session_id: str = "",
 ):
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
@@ -396,6 +495,23 @@ async def _stateless_stream_generator(
             pending_usage = chunk.usage
             continue
         yield {"data": _chunk_to_sse(chunk, completion_id, created, model)}
+
+    media_suffix, owui_files = await _finish_generated_delivery(
+        asset_before,
+        request=request,
+        workspace_cwd=None,
+        user_text=user_text,
+        session_id=session_id,
+    )
+    delivery_chunk = _delivery_stream_chunk(
+        completion_id,
+        created,
+        model,
+        media_suffix,
+        owui_files,
+    )
+    if delivery_chunk is not None:
+        yield {"data": delivery_chunk}
 
     # Final stop chunk
     yield {"data": ChatCompletionChunk(
@@ -423,9 +539,11 @@ async def _handle_stateful(
     model: str,
     incoming_session_id: str,
     user_id_value: str,
+    workspace_cwd: Path,
     cursor_client,
     session_store,
     expose_thinking: bool,
+    request: Request,
 ):
     cursor_params = body.cursor_params or None
 
@@ -455,6 +573,8 @@ async def _handle_stateful(
         initial=await session_store.consume_initial_prompt(entry.session_id),
     )
     images = _current_turn_images(body.messages)
+    asset_before = _asset_snapshot_for_request(workspace_cwd=workspace_cwd)
+    user_text = _delivery_user_text(body.messages)
 
     if body.stream:
         return EventSourceResponse(
@@ -465,26 +585,42 @@ async def _handle_stateful(
                 images=images,
                 expose_thinking=expose_thinking,
                 include_usage=_include_stream_usage(body),
+                asset_before=asset_before,
+                request=request,
+                workspace_cwd=workspace_cwd,
+                user_text=user_text,
+                session_id=incoming_session_id,
             ),
             media_type="text/event-stream",
             headers=response_headers,
         )
 
     result = await complete_stateful(entry, prompt, images=images)
+    media_suffix, owui_files = await _finish_generated_delivery(
+        asset_before,
+        request=request,
+        workspace_cwd=workspace_cwd,
+        user_text=user_text,
+        session_id=incoming_session_id,
+    )
     return JSONResponse(
         content=ChatCompletionResponse(
             model=result.actual_model or model,
             choices=[
                 ChatCompletionChoice(
                     message=ChatCompletionMessage(
-                        content=result.text,
+                        content=join_media_suffix(result.text, media_suffix),
                         reasoning_content=result.thinking or None,
                     ),
                     finish_reason=result.finish_reason,  # type: ignore[arg-type]
                 )
             ],
             usage=_openai_usage(result),
-            cursor_metadata=_cursor_metadata(result, session_id=entry.session_id),
+            cursor_metadata=_cursor_metadata(
+                result,
+                session_id=entry.session_id,
+                openwebui_files=owui_files,
+            ),
         ).model_dump(exclude_none=True),
         headers=response_headers,
     )
@@ -498,6 +634,11 @@ async def _stateful_stream_generator(
     *,
     expose_thinking: bool,
     include_usage: bool = False,
+    asset_before: AssetSnapshot | None = None,
+    request: Request | None = None,
+    workspace_cwd: Path | None = None,
+    user_text: str = "",
+    session_id: str = "",
 ):
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
@@ -519,6 +660,24 @@ async def _stateful_stream_generator(
             continue
         yield {"data": _chunk_to_sse(chunk, completion_id, created, model)}
 
+    media_suffix, owui_files = await _finish_generated_delivery(
+        asset_before,
+        request=request,
+        workspace_cwd=workspace_cwd,
+        user_text=user_text,
+        session_id=session_id,
+    )
+    delivery_chunk = _delivery_stream_chunk(
+        completion_id,
+        created,
+        model,
+        media_suffix,
+        owui_files,
+        session_id=entry.session_id,
+    )
+    if delivery_chunk is not None:
+        yield {"data": delivery_chunk}
+
     yield {"data": ChatCompletionChunk(
         id=completion_id, created=created, model=model,
         choices=[StreamChoice(delta=DeltaMessage(), finish_reason="stop")],
@@ -537,6 +696,28 @@ async def _stateful_stream_generator(
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+
+def _delivery_stream_chunk(
+    completion_id: str,
+    created: int,
+    model: str,
+    media_suffix: str,
+    owui_files: list[OpenWebUIUploadedFile],
+    session_id: str | None = None,
+) -> str | None:
+    if not media_suffix and not owui_files:
+        return None
+    metadata = None
+    if owui_files:
+        metadata = CursorMetadata(session_id=session_id, openwebui_files=owui_files)
+    return ChatCompletionChunk(
+        id=completion_id,
+        created=created,
+        model=model,
+        choices=[StreamChoice(delta=DeltaMessage(content=media_suffix or None))],
+        cursor_metadata=metadata,
+    ).model_dump_json(exclude_none=True)
 
 
 def _chunk_to_sse(chunk: StreamChunk, completion_id: str, created: int, model: str) -> str:

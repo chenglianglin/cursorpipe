@@ -68,22 +68,46 @@ class StreamChunk:
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 
-def _thinking_level_selection(model: str, level: str) -> ModelSelection:
-    """Map CURSORPIPE_THINKING_LEVEL onto a parameter the model accepts.
+def _bare_model_id(model: str) -> str:
+    """Drop a provider prefix such as ``cursor-local/``."""
+    return model.rsplit("/", 1)[-1]
 
-    Grok 4.7 has no ``thinking`` parameter. Sending one makes Cursor reject
-    the model as invalid and the run finishes with no text. Its effort
-    control is ``reasoning_effort``.
+
+def _is_grok(model: str) -> bool:
+    return _bare_model_id(model).startswith("grok")
+
+
+def _grok_selection(model: str) -> ModelSelection:
+    """Grok rejects ``thinking``. Effort and speed are fixed.
+
+    ``context=256k`` is the window Cursor accepts for Grok 4.7.
     """
-    if model == "grok-4.7":
-        params = [
+    return ModelSelection(
+        id=model,
+        params=[
             ModelParameterValue(id="context", value="256k"),
-            ModelParameterValue(id="reasoning_effort", value=level),
-            ModelParameterValue(id="fast", value="false"),
-        ]
-    else:
-        params = [ModelParameterValue(id="thinking", value=level)]
-    return ModelSelection(id=model, params=params)
+            ModelParameterValue(id="reasoning_effort", value="high"),
+            ModelParameterValue(id="fast", value="true"),
+        ],
+    )
+
+
+def _thinking_level_selection(model: str, level: str) -> ModelSelection:
+    """Map CURSORPIPE_THINKING_LEVEL onto ``thinking=low|high``."""
+    return ModelSelection(
+        id=model,
+        params=[ModelParameterValue(id="thinking", value=level)],
+    )
+
+
+def _default_model_selection(model: str) -> str | ModelSelection:
+    """Grok is always high and fast. Other models follow the global thinking level."""
+    if _is_grok(model):
+        return _grok_selection(model)
+    thinking = settings.thinking_param
+    if thinking:
+        return _thinking_level_selection(model, thinking)
+    return model
 
 
 def _agent_options(model: str, cursor_params: dict[str, str] | None = None) -> AgentOptions:
@@ -91,8 +115,9 @@ def _agent_options(model: str, cursor_params: dict[str, str] | None = None) -> A
 
     Priority:
       1. Per-request cursor_params (explicit dict from request body)
-      2. Global CURSORPIPE_THINKING_LEVEL fallback (legacy thinking=low|high)
-      3. Plain model string when neither is set
+      2. Grok: reasoning_effort=high, fast=true, context=256k
+      3. Global CURSORPIPE_THINKING_LEVEL fallback (legacy thinking=low|high)
+      4. Plain model string when neither is set
     """
     if cursor_params:
         model_sel: str | ModelSelection = ModelSelection(
@@ -100,11 +125,7 @@ def _agent_options(model: str, cursor_params: dict[str, str] | None = None) -> A
             params=[ModelParameterValue(id=k, value=v) for k, v in cursor_params.items()],
         )
     else:
-        thinking = settings.thinking_param
-        if thinking:
-            model_sel = _thinking_level_selection(model, thinking)
-        else:
-            model_sel = model
+        model_sel = _default_model_selection(model)
 
     return AgentOptions(
         model=model_sel,

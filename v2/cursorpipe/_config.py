@@ -92,6 +92,14 @@ class Settings(BaseSettings):
                 values["thinking_level"] = "high"
         return values
 
+    # ── Open WebUI generated images ─────────────────────────────────────────
+    # After each completion, upload new images under ~/.cursor/projects/*/assets
+    # (and workspace assets/output) to Open WebUI POST /api/v1/files.
+    openwebui_upload_generated_images: bool = Field(default=False)
+    openwebui_base_url: str = Field(default="")
+    # When set, used instead of the incoming Authorization Bearer on upload.
+    openwebui_api_key: str = Field(default="")
+
     # ── Logging ────────────────────────────────────────────────────────────────
     # Accepts: debug, info, warning, error, critical
     log_level: str = Field(default="info")

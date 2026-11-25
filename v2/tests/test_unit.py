@@ -360,8 +360,8 @@ class TestAgentOptions:
     """Tests that _agent_options() builds the correct AgentOptions payload."""
 
     def test_no_thinking_uses_plain_model_string(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("CURSORPIPE_THINKING_LEVEL", raising=False)
-        monkeypatch.delenv("CURSORPIPE_EXPOSE_THINKING", raising=False)
+        monkeypatch.setenv("CURSORPIPE_THINKING_LEVEL", "off")
+        monkeypatch.setenv("CURSORPIPE_EXPOSE_THINKING", "false")
 
         # Re-import after env change so settings is fresh
         import importlib
@@ -416,7 +416,7 @@ class TestAgentOptions:
     def test_grok_4_7_thinking_level_uses_reasoning_effort(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Grok 4.7 rejects thinking=low; map the global level to reasoning_effort."""
+        """Grok ignores the global level and always sends high plus fast."""
         monkeypatch.setenv("CURSORPIPE_THINKING_LEVEL", "low")
         monkeypatch.delenv("CURSORPIPE_EXPOSE_THINKING", raising=False)
 
@@ -429,11 +429,43 @@ class TestAgentOptions:
         opts = client_mod._agent_options("grok-4.7")
         from cursor_sdk import ModelSelection
         assert isinstance(opts.model, ModelSelection)
+        assert opts.model.id == "grok-4.7"
         params = {p.id: p.value for p in opts.model.params}
-        assert params.get("reasoning_effort") == "low"
+        assert params.get("reasoning_effort") == "high"
         assert params.get("context") == "256k"
-        assert params.get("fast") == "false"
+        assert params.get("fast") == "true"
         assert "thinking" not in params
+
+    def test_grok_when_thinking_off_still_high_fast(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Thinking off still sends the fixed Grok parameters, including a prefixed id."""
+        monkeypatch.setenv("CURSORPIPE_THINKING_LEVEL", "off")
+        monkeypatch.setenv("CURSORPIPE_EXPOSE_THINKING", "false")
+
+        import importlib
+        import cursorpipe._config as cfg_mod
+        importlib.reload(cfg_mod)
+        import cursorpipe._client as client_mod
+        importlib.reload(client_mod)
+
+        from cursor_sdk import ModelSelection
+        opts = client_mod._agent_options("cursor-local/grok-4.7")
+        assert isinstance(opts.model, ModelSelection)
+        assert opts.model.id == "cursor-local/grok-4.7"
+        params = {p.id: p.value for p in opts.model.params}
+        assert params == {
+            "context": "256k",
+            "reasoning_effort": "high",
+            "fast": "true",
+        }
+
+        from cursorpipe._session_store import _session_model_selection
+        selected = _session_model_selection("grok-4.6", None)
+        assert isinstance(selected, ModelSelection)
+        session_params = {p.id: p.value for p in selected.params}
+        assert session_params["reasoning_effort"] == "high"
+        assert session_params["fast"] == "true"
 
     def test_cursor_params_creates_model_selection(self) -> None:
         """Explicit cursor_params build ModelSelection regardless of THINKING_LEVEL."""
@@ -1148,3 +1180,171 @@ class TestErrorHandlers:
         request = MagicMock()
         response = await generic_error_handler(request, RuntimeError("boom"))
         assert response.status_code == 500
+
+
+@pytest.mark.unit
+class TestGeneratedAssets:
+    def test_find_new_images_after_write(self, tmp_path, monkeypatch) -> None:
+        from cursorpipe._config import settings
+        from cursorpipe._generated_assets import (
+            find_new_generated_images,
+            snapshot_generated_assets,
+        )
+
+        projects = tmp_path / ".cursor" / "projects" / "demo" / "assets"
+        projects.mkdir(parents=True)
+        monkeypatch.setattr(
+            "pathlib.Path.home", lambda: tmp_path  # type: ignore[arg-type]
+        )
+        monkeypatch.setattr(settings, "workspace", str(tmp_path))
+
+        before = snapshot_generated_assets()
+        img = projects / "team.png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\n")
+        found = find_new_generated_images(before)
+        assert len(found) == 1
+        assert found[0].name == "team.png"
+
+
+@pytest.mark.unit
+class TestOpenWebUIFiles:
+    def test_parse_file_id_variants(self) -> None:
+        from cursorpipe._openwebui_files import _parse_file_id
+
+        assert _parse_file_id({"id": "abc-123"}) == "abc-123"
+        assert _parse_file_id({"data": {"id": "nested"}}) == "nested"
+        assert _parse_file_id({"data": [{"id": "list-id"}]}) == "list-id"
+        assert _parse_file_id({}) is None
+
+
+@pytest.mark.unit
+class TestDeliveryChoice:
+    def test_image_defaults_to_media(self) -> None:
+        from pathlib import Path
+
+        from cursorpipe._delivery import DELIVERY_MEDIA, classify_delivery
+
+        assert classify_delivery(Path("output/plot.png"), "畫一張圖") == DELIVERY_MEDIA
+
+    def test_html_defaults_to_open_terminal(self) -> None:
+        from pathlib import Path
+
+        from cursorpipe._delivery import DELIVERY_OPEN_TERMINAL, classify_delivery
+
+        assert classify_delivery(Path("reports/daily.html"), "給我報表") == DELIVERY_OPEN_TERMINAL
+        assert classify_delivery(Path("output/notes.md"), "") == DELIVERY_OPEN_TERMINAL
+        assert classify_delivery(Path("output/rows.csv"), "") == DELIVERY_OPEN_TERMINAL
+
+    def test_right_panel_request_moves_images(self) -> None:
+        from pathlib import Path
+
+        from cursorpipe._delivery import DELIVERY_OPEN_TERMINAL, classify_delivery
+
+        assert classify_delivery(Path("shot.png"), "放到右側") == DELIVERY_OPEN_TERMINAL
+        assert classify_delivery(Path("shot.png"), "show it in Open Terminal") == DELIVERY_OPEN_TERMINAL
+
+    def test_media_request_keeps_documents_on_open_terminal(self) -> None:
+        from pathlib import Path
+
+        from cursorpipe._delivery import DELIVERY_MEDIA, DELIVERY_OPEN_TERMINAL, classify_delivery
+
+        assert classify_delivery(Path("reports/daily.html"), "請用 MEDIA") == DELIVERY_OPEN_TERMINAL
+        assert classify_delivery(Path("plot.png"), "請用 MEDIA 顯示") == DELIVERY_MEDIA
+
+    def test_system_prompt_wrapper_does_not_count_as_the_question(self) -> None:
+        from pathlib import Path
+
+        from cursorpipe._delivery import DELIVERY_MEDIA, classify_delivery
+
+        wrapped = (
+            "[Open WebUI system prompt for this chat "
+            "(set on the model, the chat's folder or by the user in Open WebUI; "
+            "it comes with every message):] 右側資料夾\n\n"
+            "畫一張圖"
+        )
+        assert classify_delivery(Path("plot.png"), wrapped) == DELIVERY_MEDIA
+
+    def test_media_line_and_join(self) -> None:
+        from cursorpipe._delivery import join_media_suffix, media_content_line
+
+        line = media_content_line("http://owui/", "file-1")
+        assert line == "MEDIA:http://owui/api/v1/files/file-1/content"
+        assert join_media_suffix("完成", line) == "完成\n" + line
+        assert join_media_suffix("", "") == ""
+
+    def test_open_terminal_user_id(self) -> None:
+        from cursorpipe._delivery import open_terminal_user_id
+
+        uid = "f9805bfc-e9c7-45c4-91d4-788b37eda32f"
+        assert open_terminal_user_id(None, f"{uid}:chat-1") == uid
+        assert open_terminal_user_id(uid, "agent:tenant-a:ignored") == uid
+        assert open_terminal_user_id(None, "agent:tenant-a:openwebui") is None
+
+    def test_home_relative_path(self) -> None:
+        from pathlib import Path
+
+        from cursorpipe._delivery import home_relative_path
+
+        assert home_relative_path(Path("/ws/output/reports/a.html")) == "output/reports/a.html"
+        assert home_relative_path(Path("/ws/reports/a.md")) == "reports/a.md"
+        assert home_relative_path(Path("/tmp/shot.png")) == "output/shot.png"
+
+
+class _FakeResponse:
+    def raise_for_status(self) -> None:
+        return None
+
+
+class _FakeHttp:
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    async def post(self, url, headers=None, json=None):
+        self.calls.append(("POST", url, headers, json))
+        return _FakeResponse()
+
+    async def get(self, url, headers=None, params=None):
+        self.calls.append(("GET", url, headers, params))
+        return _FakeResponse()
+
+
+@pytest.mark.unit
+class TestOpenTerminalPublish:
+    async def test_writes_html_then_displays(self, tmp_path) -> None:
+        from cursorpipe._delivery import publish_open_terminal_files
+
+        report = tmp_path / "output" / "reports" / "daily.html"
+        report.parent.mkdir(parents=True)
+        report.write_text("<p>ok</p>", encoding="utf-8")
+        http = _FakeHttp()
+        written = await publish_open_terminal_files(
+            [report],
+            user_id="user-1",
+            api_key="test-token",
+            base_url="http://open-terminal.test",
+            client=http,
+        )
+        assert written == ["output/reports/daily.html"]
+        assert http.calls[0][0] == "POST"
+        assert http.calls[0][1] == "http://open-terminal.test/files/write"
+        assert http.calls[0][2]["x-user-id"] == "user-1"
+        assert http.calls[0][2]["Authorization"] == "Bearer test-token"
+        assert http.calls[0][3] == {"path": "output/reports/daily.html", "content": "<p>ok</p>"}
+        assert http.calls[1][0] == "GET"
+        assert http.calls[1][3] == {"path": "output/reports/daily.html"}
+
+    async def test_missing_credentials_skips(self, tmp_path) -> None:
+        from cursorpipe._delivery import publish_open_terminal_files
+
+        report = tmp_path / "reports" / "a.md"
+        report.parent.mkdir(parents=True)
+        report.write_text("hi", encoding="utf-8")
+        http = _FakeHttp()
+        written = await publish_open_terminal_files(
+            [report],
+            user_id="",
+            api_key="",
+            client=http,
+        )
+        assert written == []
+        assert http.calls == []

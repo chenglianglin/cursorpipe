@@ -28,18 +28,15 @@ def _session_model_selection(
     model: str,
     cursor_params: dict[str, str] | None,
 ) -> str | ModelSelection:
-    """Match stateless model parameters, including the grok-4.7 effort mapping."""
+    """Match stateless model parameters. Grok is always high and fast."""
     if cursor_params:
         return ModelSelection(
             id=model,
             params=[ModelParameterValue(id=k, value=v) for k, v in cursor_params.items()],
         )
-    level = settings.thinking_param
-    if level:
-        from cursorpipe._client import _thinking_level_selection
+    from cursorpipe._client import _default_model_selection
 
-        return _thinking_level_selection(model, level)
-    return model
+    return _default_model_selection(model)
 
 
 @dataclass
