@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -120,11 +121,60 @@ def openclaw_agent_id_from_transcript(project_root: Path, session_id: str) -> st
     return None
 
 
+def _load_openclaw_workspaces(project_root: Path) -> tuple[str | None, dict[str, str]]:
+    """Read default and per-agent workspace paths from openclaw.json.
+
+    Missing or unreadable config returns ``(None, {})``. Entry keys are
+    lowercased to match validated agent ids.
+    """
+    path = project_root / "openclaw.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None, {}
+    if not isinstance(data, dict):
+        return None, {}
+    agents = data.get("agents")
+    if not isinstance(agents, dict):
+        return None, {}
+    defaults = agents.get("defaults")
+    default_workspace: str | None = None
+    if isinstance(defaults, dict):
+        raw_default = defaults.get("workspace")
+        if isinstance(raw_default, str) and raw_default.strip():
+            default_workspace = raw_default.strip()
+    entries = agents.get("entries")
+    mapped: dict[str, str] = {}
+    if isinstance(entries, dict):
+        for key, value in entries.items():
+            if not isinstance(key, str) or not isinstance(value, dict):
+                continue
+            raw = value.get("workspace")
+            if isinstance(raw, str) and raw.strip():
+                mapped[key.strip().lower()] = raw.strip()
+    return default_workspace, mapped
+
+
+def _resolve_configured_workspace(project_root: Path, raw: str) -> Path:
+    path = Path(raw).expanduser()
+    if path.is_absolute():
+        return path
+    return project_root / path
+
+
 def agent_workspace_dir(project_root: Path, agent_id: str) -> Path:
-    """Map an OpenClaw agent id to its Cursor project directory."""
-    if agent_id == "main":
-        return project_root / "workspace"
-    return project_root / "workspaces" / agent_id
+    """Map an OpenClaw agent id to its Cursor project directory.
+
+    ``main`` and agents with no entry use ``agents.defaults.workspace``.
+    Every other agent uses ``agents.entries.<id>.workspace`` when set.
+    Without a configured path, the default directory is ``<project_root>/workspace``.
+    """
+    default_workspace, entries = _load_openclaw_workspaces(project_root)
+    configured = None if agent_id == "main" else entries.get(agent_id)
+    raw = configured or default_workspace
+    if raw:
+        return _resolve_configured_workspace(project_root, raw)
+    return project_root / "workspace"
 
 
 def resolve_workspace_layout(

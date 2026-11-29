@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator
+from pathlib import Path
 from contextlib import asynccontextmanager
 
 from cursor_sdk import AsyncClient
@@ -29,6 +30,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from cursorpipe._config import settings
 from cursorpipe._logging_setup import header_logging_status_message
+from cursorpipe._search_scope import ensure_library_search_excludes
 from cursorpipe._session_store import SessionStore
 from cursorpipe_server.errors import (
     cursor_error_handler,
@@ -64,6 +66,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # cursor_client is set to None so /health returns 503 until bridge is ready.
     app.state.cursor_client = None
+
+    added = ensure_library_search_excludes(Path(settings.workspace).expanduser())
+    if added:
+        logger.info(
+            "cursor search scope excludes installed libraries: %s",
+            ", ".join(added),
+        )
 
     async with await AsyncClient.launch_bridge(workspace=settings.workspace) as client:
         app.state.cursor_client = client

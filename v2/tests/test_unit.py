@@ -12,6 +12,7 @@ Tests the internal components of cursorpipe v2:
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
@@ -152,6 +153,24 @@ class TestUserWorkspace:
         monkeypatch.setenv("CURSORPIPE_USER_WORKSPACE_MODE", "off")
         monkeypatch.setenv("CURSORPIPE_SESSION_USER_ID_ENV", "false")
         monkeypatch.setattr(cfg, "settings", Settings(_env_file=None))
+        (tmp_path / "openclaw.json").write_text(
+            json.dumps(
+                {
+                    "agents": {
+                        "defaults": {"workspace": "workspace"},
+                        "entries": {
+                            "coordinator": {
+                                "workspace": "workspace/coordinator"
+                            },
+                            "my-research": {
+                                "workspace": "workspaces/my-research"
+                            },
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
 
         digest = "44a4bd23fb43e866c2dd3fa45399424f"
         assert openclaw_agent_id_from_session(f"openclaw-webchat-{digest}") is None
@@ -192,6 +211,18 @@ class TestUserWorkspace:
         assert isinstance(other_http, dict)
         assert other_http["cwd"] == [str(tmp_path / "workspaces" / "my-research")]
 
+        coordinator = local_agent_options_for_session(
+            f"openclaw-webchat-coordinator-{digest[:8]}"
+        )
+        assert isinstance(coordinator, dict)
+        assert coordinator["cwd"] == [str(tmp_path / "workspace" / "coordinator")]
+
+        unlisted = local_agent_options_for_session(
+            "agent:writer:openai-user:openwebui:user:chat:room:1"
+        )
+        assert isinstance(unlisted, dict)
+        assert unlisted["cwd"] == [str(tmp_path / "workspace")]
+
         assert openclaw_agent_id_from_session("agent:../x:rest") is None
         assert openclaw_agent_id_from_session(
             "6be3b645-0ca5-4428-baba-cd79ebb3608f:0"
@@ -210,6 +241,21 @@ class TestUserWorkspace:
         monkeypatch.setenv("CURSORPIPE_USER_WORKSPACE_MODE", "off")
         monkeypatch.setenv("CURSORPIPE_SESSION_USER_ID_ENV", "false")
         monkeypatch.setattr(cfg, "settings", Settings(_env_file=None))
+        (tmp_path / "openclaw.json").write_text(
+            json.dumps(
+                {
+                    "agents": {
+                        "defaults": {"workspace": "workspace"},
+                        "entries": {
+                            "my-research": {
+                                "workspace": "workspaces/my-research"
+                            },
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
 
         transcript = "a0a1cfbc-3068-4964-9357-3c84823b3293"
         session_key = (
@@ -258,6 +304,57 @@ class TestUserWorkspace:
         older_routed = local_agent_options_for_session(f"{older}:1")
         assert isinstance(older_routed, dict)
         assert older_routed["cwd"] == [str(tmp_path / "workspaces" / "my-research")]
+
+    def test_agent_workspace_dir_uses_configured_absolute_paths(
+        self, tmp_path
+    ) -> None:
+        from cursorpipe._user_workspace import agent_workspace_dir
+
+        state = tmp_path / "state"
+        coordinator = state / "workspace" / "coordinator"
+        tenant = state / "workspaces" / "tenant-a"
+        (tmp_path / "openclaw.json").write_text(
+            json.dumps(
+                {
+                    "agents": {
+                        "defaults": {"workspace": str(state / "workspace")},
+                        "entries": {
+                            "coordinator": {"workspace": str(coordinator)},
+                            "tenant-a": {"workspace": str(tenant)},
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        assert agent_workspace_dir(tmp_path, "main") == state / "workspace"
+        assert agent_workspace_dir(tmp_path, "coordinator") == coordinator
+        assert agent_workspace_dir(tmp_path, "tenant-a") == tenant
+        assert agent_workspace_dir(tmp_path, "writer") == state / "workspace"
+
+
+@pytest.mark.unit
+class TestLibrarySearchScope:
+    def test_appends_only_missing_library_patterns(self, tmp_path) -> None:
+        from cursorpipe._search_scope import (
+            LIBRARY_IGNORE_PATTERNS,
+            ensure_library_search_excludes,
+        )
+
+        ignore = tmp_path / ".cursorignore"
+        ignore.write_text("npm/\nnode_modules/\n", encoding="utf-8")
+
+        added = ensure_library_search_excludes(tmp_path)
+        assert "npm/" not in added
+        assert "node_modules/" not in added
+        assert "**/.venv/" in added
+
+        text = ignore.read_text(encoding="utf-8")
+        for pattern in LIBRARY_IGNORE_PATTERNS:
+            assert pattern in text
+        assert ensure_library_search_excludes(tmp_path) == []
+        assert text.count("npm/") == ignore.read_text(encoding="utf-8").count("npm/")
 
 
 @pytest.mark.unit
