@@ -416,7 +416,7 @@ class TestAgentOptions:
     def test_grok_4_7_thinking_level_uses_reasoning_effort(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Grok ignores the global level and always sends high plus fast."""
+        """Grok ignores the global level and always sends medium plus fast."""
         monkeypatch.setenv("CURSORPIPE_THINKING_LEVEL", "low")
         monkeypatch.delenv("CURSORPIPE_EXPOSE_THINKING", raising=False)
 
@@ -431,7 +431,7 @@ class TestAgentOptions:
         assert isinstance(opts.model, ModelSelection)
         assert opts.model.id == "grok-4.7"
         params = {p.id: p.value for p in opts.model.params}
-        assert params.get("reasoning_effort") == "high"
+        assert params.get("reasoning_effort") == "medium"
         assert params.get("context") == "256k"
         assert params.get("fast") == "true"
         assert "thinking" not in params
@@ -456,7 +456,7 @@ class TestAgentOptions:
         params = {p.id: p.value for p in opts.model.params}
         assert params == {
             "context": "256k",
-            "reasoning_effort": "high",
+            "reasoning_effort": "medium",
             "fast": "true",
         }
 
@@ -464,7 +464,7 @@ class TestAgentOptions:
         selected = _session_model_selection("grok-4.6", None)
         assert isinstance(selected, ModelSelection)
         session_params = {p.id: p.value for p in selected.params}
-        assert session_params["reasoning_effort"] == "high"
+        assert session_params["reasoning_effort"] == "medium"
         assert session_params["fast"] == "true"
 
     def test_cursor_params_creates_model_selection(self) -> None:
@@ -1348,3 +1348,49 @@ class TestOpenTerminalPublish:
         )
         assert written == []
         assert http.calls == []
+
+
+@pytest.mark.unit
+class TestToolTrace:
+    def test_label_reads_shell_command_and_redacts_token(self) -> None:
+        from cursorpipe._tool_trace import label_tool_call
+
+        name, target = label_tool_call(
+            {"shellToolCall": {"args": {"command": "python3 run.py access_token=secret-token"}}}
+        )
+        assert name == "shell"
+        assert "secret-token" not in target
+        assert "python3 run.py" in target
+        assert "<redacted>" in target
+
+    def test_ledger_keeps_one_row_from_start_to_done(self) -> None:
+        from cursorpipe._tool_trace import ToolLedger, note_interaction, note_tool_message
+
+        class Update:
+            def __init__(self, kind, call_id, tool_call):
+                self.type = kind
+                self.call_id = call_id
+                self.tool_call = tool_call
+
+        class Message:
+            type = "tool_call"
+            call_id = "c1"
+            name = "Write"
+            status = "completed"
+            args = {"path": "tmp_script.py"}
+
+        ledger = ToolLedger()
+        note_interaction(
+            ledger,
+            Update("tool-call-started", "c1", {"name": "Write", "args": {"path": "tmp_script.py"}}),
+        )
+        note_tool_message(ledger, Message())
+        rows = ledger.as_list()
+        assert rows == [
+            {
+                "call_id": "c1",
+                "name": "Write",
+                "status": "completed",
+                "target": "tmp_script.py",
+            }
+        ]

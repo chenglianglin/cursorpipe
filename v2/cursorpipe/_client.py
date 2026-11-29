@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Literal
 from cursor_sdk import AgentOptions, ModelParameterValue, ModelSelection, SDKImage, UserMessage
 
 from cursorpipe._config import local_agent_options, settings
+from cursorpipe._tool_trace import ToolLedger, note_interaction, note_tool_message
 
 if TYPE_CHECKING:
     from cursor_sdk import AsyncClient
@@ -53,16 +54,18 @@ class CompletionResult:
     thinking: str | None = None
     thinking_duration_ms: int = 0
     usage: "TokenUsage | None" = None
+    tools: list[dict[str, str]] | None = None
 
 
 @dataclass
 class StreamChunk:
     """A single chunk yielded during streaming."""
 
-    type: Literal["text", "thinking", "usage"]
+    type: Literal["text", "thinking", "usage", "tools"]
     text: str = ""
     thinking_duration_ms: int = 0
     usage: "TokenUsage | None" = None
+    tools: list[dict[str, str]] | None = None
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -86,7 +89,7 @@ def _grok_selection(model: str) -> ModelSelection:
         id=model,
         params=[
             ModelParameterValue(id="context", value="256k"),
-            ModelParameterValue(id="reasoning_effort", value="high"),
+            ModelParameterValue(id="reasoning_effort", value="medium"),
             ModelParameterValue(id="fast", value="true"),
         ],
     )
@@ -101,7 +104,7 @@ def _thinking_level_selection(model: str, level: str) -> ModelSelection:
 
 
 def _default_model_selection(model: str) -> str | ModelSelection:
-    """Grok is always high and fast. Other models follow the global thinking level."""
+    """Grok is always medium and fast. Other models follow the global thinking level."""
     if _is_grok(model):
         return _grok_selection(model)
     thinking = settings.thinking_param
@@ -115,7 +118,7 @@ def _agent_options(model: str, cursor_params: dict[str, str] | None = None) -> A
 
     Priority:
       1. Per-request cursor_params (explicit dict from request body)
-      2. Grok: reasoning_effort=high, fast=true, context=256k
+      2. Grok: reasoning_effort=medium, fast=true, context=256k
       3. Global CURSORPIPE_THINKING_LEVEL fallback (legacy thinking=low|high)
       4. Plain model string when neither is set
     """
@@ -267,8 +270,8 @@ def prepend_account_context(prompt: str, messages: list) -> str:
     return f"{reference}\n\n{prompt}"
 
 
-async def _collect_messages(run) -> tuple[str, str, int]:
-    """Drain run.messages(), returning (text, thinking_text, thinking_duration_ms).
+async def _collect_messages(run) -> tuple[str, str, int, list[dict[str, str]]]:
+    """Drain run.messages(), returning text, thinking, thinking ms, and tool traces.
 
     After this coroutine returns the run stream is exhausted and run.result,
     run.duration_ms, run.id, run.model are all populated.
@@ -276,9 +279,11 @@ async def _collect_messages(run) -> tuple[str, str, int]:
     text_parts: list[str] = []
     thinking_parts: list[str] = []
     thinking_ms: int = 0
+    ledger = ToolLedger()
 
     async for message in run.messages():
         try:
+            note_tool_message(ledger, message)
             if message.type == "thinking":
                 thinking_parts.append(getattr(message, "text", "") or "")
                 thinking_ms += getattr(message, "thinking_duration_ms", 0) or 0
@@ -293,7 +298,7 @@ async def _collect_messages(run) -> tuple[str, str, int]:
 
     text = "".join(text_parts)
     thinking = "\n".join(t for t in thinking_parts if t)
-    return text, thinking, thinking_ms
+    return text, thinking, thinking_ms, ledger.as_list()
 
 
 async def _stream_run_chunks(
@@ -309,8 +314,11 @@ async def _stream_run_chunks(
     stream while withholding all content until the run finishes.
     """
     received_text_delta = False
+    ledger = ToolLedger()
 
     async for event in run.events():
+        note_interaction(ledger, getattr(event, "interaction_update", None))
+        note_tool_message(ledger, getattr(event, "sdk_message", None))
         update = getattr(event, "interaction_update", None)
         update_type = getattr(update, "type", None)
 
@@ -354,6 +362,10 @@ async def _stream_run_chunks(
                 if getattr(block, "type", None) == "text" and block.text:
                     yield StreamChunk(type="text", text=block.text)
 
+    tools = ledger.as_list()
+    if tools:
+        yield StreamChunk(type="tools", tools=tools)
+
 
 # ── Stateless ────────────────────────────────────────────────────────────────
 
@@ -372,7 +384,7 @@ async def complete(
     agent = await cursor_client.agents.create(_agent_options(effective_model, cursor_params))
     try:
         run = await agent.send(_outbound_message(prompt, images))
-        text, thinking, thinking_ms = await _collect_messages(run)
+        text, thinking, thinking_ms, tools = await _collect_messages(run)
 
         result_text = text or getattr(run, "result", "") or ""
         actual_model: str | None = None
@@ -391,6 +403,7 @@ async def complete(
             thinking=thinking if has_thinking else None,
             thinking_duration_ms=thinking_ms if has_thinking else 0,
             usage=await _resolve_run_usage(run),
+            tools=tools,
         )
     finally:
         await _close_agent(agent)
@@ -436,7 +449,7 @@ async def complete_stateful(
 ) -> CompletionResult:
     """Send one turn to a persistent Agent. The SDK holds full history."""
     run = await session_entry.agent.send(_outbound_message(last_user_message, images))
-    text, thinking, thinking_ms = await _collect_messages(run)
+    text, thinking, thinking_ms, tools = await _collect_messages(run)
 
     result_text = text or getattr(run, "result", "") or ""
     actual_model: str | None = None
@@ -455,6 +468,7 @@ async def complete_stateful(
         thinking=thinking if settings.thinking_param else None,
         thinking_duration_ms=thinking_ms if settings.thinking_param else 0,
         usage=await _resolve_run_usage(run),
+        tools=tools,
     )
 
 

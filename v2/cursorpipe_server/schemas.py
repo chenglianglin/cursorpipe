@@ -123,6 +123,15 @@ class OpenWebUIUploadedFile(BaseModel):
     local_path: str = ""
 
 
+class CursorToolCall(BaseModel):
+    """One tool call from the Cursor run. Target is a short path or command, not the script."""
+
+    call_id: str = ""
+    name: str = ""
+    status: str = ""
+    target: str = ""
+
+
 class CursorMetadata(BaseModel):
     duration_ms: int = 0
     run_id: str | None = None
@@ -132,6 +141,7 @@ class CursorMetadata(BaseModel):
     thinking_duration_ms: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    tools: list[CursorToolCall] = Field(default_factory=list)
     openwebui_files: list[OpenWebUIUploadedFile] = Field(default_factory=list)
 
 

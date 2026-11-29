@@ -9,6 +9,24 @@ from cursorpipe._config import settings
 _ACCESS_LOGGERS = ("cursorpipe.access", "cursorpipe.completions")
 
 
+def _enable_tool_trace_logger() -> None:
+    """Show tool lines even when the root log level is error."""
+    tool_logger = logging.getLogger("cursorpipe.tools")
+    tool_logger.setLevel(logging.INFO)
+    tool_logger.propagate = False
+    if tool_logger.handlers:
+        return
+    handler = logging.StreamHandler()
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            datefmt="%Y-%m-%dT%H:%M:%S",
+        )
+    )
+    tool_logger.addHandler(handler)
+
+
 def configure_logging() -> None:
     """Configure root logging and bump access loggers when header debug is on."""
     level_name = settings.log_level.upper()
@@ -20,6 +38,7 @@ def configure_logging() -> None:
         datefmt="%Y-%m-%dT%H:%M:%S",
         force=True,
     )
+    _enable_tool_trace_logger()
 
     if settings.effective_log_request_headers:
         # Session / stateful header lines use INFO so they appear even when the

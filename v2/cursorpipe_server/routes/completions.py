@@ -54,6 +54,7 @@ from cursorpipe_server.schemas import (
     ChatCompletionResponse,
     CompletionUsage,
     CursorMetadata,
+    CursorToolCall,
     DeltaMessage,
     OpenWebUIUploadedFile,
     StreamChoice,
@@ -287,6 +288,7 @@ def _cursor_metadata(
         thinking_duration_ms=result.thinking_duration_ms,
         cache_read_tokens=usage.cache_read_tokens if usage else 0,
         cache_write_tokens=usage.cache_write_tokens if usage else 0,
+        tools=[CursorToolCall(**item) for item in (result.tools or [])],
         openwebui_files=list(openwebui_files or ()),
     )
 
@@ -476,6 +478,7 @@ async def _stateless_stream_generator(
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
     pending_usage = None
+    tool_calls: list[dict[str, str]] = []
 
     # Opening chunk with role
     yield {"data": ChatCompletionChunk(
@@ -493,6 +496,9 @@ async def _stateless_stream_generator(
     ):
         if chunk.type == "usage":
             pending_usage = chunk.usage
+            continue
+        if chunk.type == "tools":
+            tool_calls = list(chunk.tools or [])
             continue
         yield {"data": _chunk_to_sse(chunk, completion_id, created, model)}
 
@@ -517,6 +523,10 @@ async def _stateless_stream_generator(
     yield {"data": ChatCompletionChunk(
         id=completion_id, created=created, model=model,
         choices=[StreamChoice(delta=DeltaMessage(), finish_reason="stop")],
+        cursor_metadata=CursorMetadata(
+            session_id=session_id or None,
+            tools=[CursorToolCall(**item) for item in tool_calls],
+        ) if tool_calls else None,
     ).model_dump_json(exclude_none=True)}
 
     if include_usage and pending_usage is not None:
@@ -643,6 +653,7 @@ async def _stateful_stream_generator(
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
     pending_usage = None
+    tool_calls: list[dict[str, str]] = []
 
     yield {"data": ChatCompletionChunk(
         id=completion_id, created=created, model=model,
@@ -657,6 +668,9 @@ async def _stateful_stream_generator(
     ):
         if chunk.type == "usage":
             pending_usage = chunk.usage
+            continue
+        if chunk.type == "tools":
+            tool_calls = list(chunk.tools or [])
             continue
         yield {"data": _chunk_to_sse(chunk, completion_id, created, model)}
 
@@ -681,6 +695,10 @@ async def _stateful_stream_generator(
     yield {"data": ChatCompletionChunk(
         id=completion_id, created=created, model=model,
         choices=[StreamChoice(delta=DeltaMessage(), finish_reason="stop")],
+        cursor_metadata=CursorMetadata(
+            session_id=entry.session_id,
+            tools=[CursorToolCall(**item) for item in tool_calls],
+        ) if tool_calls else None,
     ).model_dump_json(exclude_none=True)}
 
     if include_usage and pending_usage is not None:
